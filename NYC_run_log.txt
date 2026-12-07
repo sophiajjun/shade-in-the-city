@@ -1,0 +1,205 @@
+Run log for NYC   (2026-12-07 12:39)
+Settings: YEAR = 2022 | STOP_AFTER = 9 | projection = EPSG:32618
+Files used: trees = nyc_street_trees.csv | HOLC = holc/*.json | heat = heat_nyc.csv
+
+======================================================================
+STEP 1: Load and clean the street tree points
+======================================================================
+Rows in tree file: 683788
+['tree_id', 'block_id', 'created_at', 'tree_dbh', 'stump_diam', 'curb_loc', 'status', 'health', 'spc_latin', 'spc_common', 'steward', 'guards', 'sidewalk', 'user_type', 'problems', 'root_stone', 'root_grate', 'root_other', 'trunk_wire', 'trnk_light', 'trnk_other', 'brch_light', 'brch_shoe', 'brch_other', 'address', 'postcode', 'zip_city', 'community board', 'borocode', 'borough', 'cncldist', 'st_assem', 'st_senate', 'nta', 'nta_name', 'boro_ct', 'state', 'latitude', 'longitude', 'x_sp', 'y_sp', 'council district', 'census tract', 'bin', 'bbl']
+Trees kept: 652173
+
+======================================================================
+STEP 2: Load census tracts
+======================================================================
+Using FIPS code '36' for input 'NY'
+Tracts: 2324
+
+======================================================================
+STEP 3: Median income and percent non-white (ACS 5-year)
+======================================================================
+Census tracts downloaded for county 005 : 361
+Census tracts downloaded for county 047 : 805
+Census tracts downloaded for county 061 : 310
+Census tracts downloaded for county 081 : 725
+Census tracts downloaded for county 085 : 126
+       median_income      pop  pct_nonwhite
+count         2201.0   2327.0        2242.0
+mean         85195.8   3705.4          68.9
+std          41342.3   2062.0          28.1
+min          11406.0      0.0           0.0
+25%          57340.0   2293.0          45.1
+50%          78750.0   3445.0          76.8
+75%         103673.0   4873.0          95.8
+max         250001.0  15945.0         100.0
+
+======================================================================
+STEP 4: Street miles per tract (Census roads cut at tract borders)
+======================================================================
+Using FIPS code '36' for input 'NY'
+Using FIPS code '36' for input 'NY'
+Using FIPS code '36' for input 'NY'
+Using FIPS code '36' for input 'NY'
+Using FIPS code '36' for input 'NY'
+Road segments kept: 18490
+count    2322.0
+mean        3.0
+std         2.5
+min         0.0
+25%         1.8
+50%         2.3
+75%         3.1
+max        27.1
+Name: street_miles, dtype: float64
+
+======================================================================
+STEP 5: Trees per street mile, tree size and tree health by tract
+======================================================================
+Tracts with street miles > 0: 2322
+count    2322.0
+mean       96.9
+std        39.5
+min         0.0
+25%        71.5
+50%        96.5
+75%       120.2
+max       402.1
+Name: trees_per_mile, dtype: float64
+
+======================================================================
+STEP 6: Historic redlining (HOLC) grade for each tract
+======================================================================
+HOLC files found: ['holc/mappinginequality.json']
+HOLC columns: ['area_id', 'city', 'state', 'city_survey', 'category', 'grade', 'label', 'residential', 'commercial', 'industrial', 'fill', 'geometry']
+HOLC polygons in this city: 815
+holc_grade
+C    352
+D    211
+B    182
+A     53
+E      1
+Name: count, dtype: int64
+Tracts by HOLC grade:
+holc_grade
+C           881
+D           582
+Ungraded    516
+B           316
+A            27
+Name: count, dtype: int64
+
+======================================================================
+STEP 7: Join income, race and heat; build income groups
+======================================================================
+Heat values loaded for 1982 tracts in this city
+Tracts with a heat value: 1865 of 2322
+Missing values by column (tracts that will be dropped):
+median_income     121
+pct_nonwhite       80
+trees_per_mile      0
+heat              457
+dtype: int64
+Tracts in analysis: 1801 of 2322
+Income quartile cut points (median household income, dollars):
+0.25    56518.0
+0.50    77200.0
+0.75    98672.0
+Name: median_income, dtype: float64
+Tracts per income quartile:
+income_quartile
+Q1 (lowest)     451
+Q2              450
+Q3              450
+Q4 (highest)    450
+Name: count, dtype: int64
+Tracts per HOLC grade in the analysis:
+holc_grade
+C           777
+D           453
+B           291
+Ungraded    264
+A            16
+Name: count, dtype: int64
+
+======================================================================
+STEP 8: Analysis: groups, correlations, regression, mirage tracts
+======================================================================
+Mirage tracts (top third of trees AND top third of heat): 166
+
+Trees per street mile by income quartile:
+                 count   mean  median
+income_quartile                      
+Q1 (lowest)        451   91.1    91.5
+Q2                 450   96.4    93.1
+Q3                 450  100.0   101.3
+Q4 (highest)       450  110.1   107.6
+
+Trees per street mile by HOLC grade:
+            count   mean  median
+holc_grade                      
+A              16  128.5   161.7
+B             291  104.9   101.7
+C             777   98.9    96.9
+D             453   96.9    97.0
+Ungraded      264   97.3    98.8
+
+Average trunk diameter (inches) by income quartile:
+                 mean  median
+income_quartile              
+Q1 (lowest)      10.0     9.1
+Q2               12.0    11.8
+Q3               13.1    13.0
+Q4 (highest)     12.6    12.7
+
+Average trunk diameter (inches) by HOLC grade:
+            mean  median
+holc_grade              
+A           11.5    10.1
+B           12.9    13.1
+C           12.5    12.5
+D           10.3     9.7
+Ungraded    11.9    11.3
+
+Percent of trees rated Good by income quartile:
+                 mean  median
+income_quartile              
+Q1 (lowest)      79.7    81.5
+Q2               81.7    83.1
+Q3               82.0    84.2
+Q4 (highest)     81.6    83.0
+
+Percent of trees rated Good by HOLC grade:
+            mean  median
+holc_grade              
+A           80.8    80.9
+B           83.0    83.7
+C           81.9    83.6
+D           79.9    82.1
+Ungraded    79.5    81.4
+
+Correlations:
+                trees_per_mile  median_income  pct_nonwhite  mean_dbh  pct_good  heat
+trees_per_mile            1.00           0.26         -0.28     -0.03      0.05 -0.07
+median_income             0.26           1.00         -0.48      0.22      0.05 -0.14
+pct_nonwhite             -0.28          -0.48          1.00     -0.10      0.04  0.32
+mean_dbh                 -0.03           0.22         -0.10      1.00      0.26  0.28
+pct_good                  0.05           0.05          0.04      0.26      1.00  0.17
+heat                     -0.07          -0.14          0.32      0.28      0.17  1.00
+
+Regression of heat on trees, income ($1000s) and percent non-white:
+==================================================================================
+                     coef    std err          t      P>|t|      [0.025      0.975]
+----------------------------------------------------------------------------------
+Intercept          3.8719      0.257     15.049      0.000       3.367       4.377
+trees_per_mile     0.0013      0.001      1.000      0.317      -0.001       0.004
+income_k           0.0005      0.001      0.331      0.741      -0.002       0.003
+pct_nonwhite       0.0241      0.002     12.769      0.000       0.020       0.028
+==================================================================================
+R-squared: 0.103
+Saved NYC_tract_table.csv
+
+======================================================================
+STEP 9: Maps and charts
+======================================================================
+Saved figures: NYC_charts_groups.png, NYC_map_mirage.png, NYC_map_tree_density.png
+Saved log: NYC_run_log.txt
