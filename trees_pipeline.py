@@ -1,8 +1,3 @@
-# Shade in the City: street trees, heat, and historic redlining
-# One script for both cities. Set CITY = 'NYC' (Kayla) or CITY = 'LA' (Sophie).
-# Run it one STEP at a time: set STOP_AFTER to the step you want, run, and check the printout.
-# Everything printed is also saved to <CITY>_run_log.txt.
-# Census API key: save it alone in census_key.txt next to this script (never put it in the code).
 
 import datetime
 import glob
@@ -17,62 +12,57 @@ import statsmodels.formula.api as smf
 from shapely import make_valid
 from matplotlib_scalebar.scalebar import ScaleBar
 
-# ----------------------------------------------------------------------
-# SETTINGS: the only part that changes between cities
-# ----------------------------------------------------------------------
-CITY = 'LA'           # 'NYC' or 'LA'
-STOP_AFTER = 9        # run steps 1..STOP_AFTER, then stop
-YEAR = 2022           # ACS 5-year and tract year (keep the same in both cities)
+CITY = 'LA'          
+STOP_AFTER = 9        
+YEAR = 2022           
 
 CONFIG = {
     'NYC': dict(
         state='NY', state_fips='36',
-        counties=['005', '047', '061', '081', '085'],   # Bronx, Kings, New York, Queens, Richmond
-        crs='EPSG:32618',                                # UTM zone 18N, meters
-        tree_file='nyc_street_trees.csv',                # NYC Street Tree Census (csv from NYC Open Data)
+        counties=['005', '047', '061', '081', '085'],   
+        crs='EPSG:32618',                                
+        tree_file='nyc_street_trees.csv',                
         lat_col='latitude', lon_col='longitude',
-        status_col='status', status_keep='Alive',        # drop stumps and dead trees; set status_col=None if none
-        holc_files='holc_nyc/*.json',                    # HOLC files from Mapping Inequality
-        heat_file='heat_nyc.csv',                        # Yale UHI download (Census_geoid, UHI_summer_day) or GEOID, heat
+        status_col='status', status_keep='Alive',        
+        holc_files='holc_nyc/*.json',                    
+        heat_file='heat_nyc.csv',                        
     ),
     'LA': dict(
         state='CA', state_fips='06',
-        counties=['037'],                                # Los Angeles County
-        crs='EPSG:32611',                                # UTM zone 11N, meters
-        tree_file='la_street_trees.csv',                 # StreetsLA TreeKeeper inventory via github.com/stiles/la-trees
-        lat_col='latitude', lon_col='longitude',         # checked: matches the LA file
+        counties=['037'],                                
+        crs='EPSG:32611',                                
+        tree_file='la_street_trees.csv',                 
+        lat_col='latitude', lon_col='longitude',         
         status_col=None, status_keep=None,
-        drop_col='trees_spec',                           # species column also marks empty sites, stumps and dead trees
-        drop_words=['VACANT', 'STUMP', 'DEAD'],          # these rows are not living trees
-        city_place='44000',                              # City of LA place code: the tree inventory covers only the city
+        drop_col='trees_spec',                           
+        drop_words=['VACANT', 'STUMP', 'DEAD'],          
+        city_place='44000',                              
         holc_files='holc_la/*.json',
-        heat_file='heat_la.csv',                         # columns: GEOID, heat
+        heat_file='heat_la.csv',                         
     ),
 }
 cfg = CONFIG[CITY]
 M_PER_MILE = 1609.34
 
 
-# ----------------------------------------------------------------------
 # STEP 1. Tree points
-# ----------------------------------------------------------------------
 def load_trees(cfg):
     trees = pd.read_csv(cfg['tree_file'], low_memory=False)
     print('Rows in tree file:', len(trees))
-    print(list(trees.columns))        # look at this list: are the lat/lon names right?
+    print(list(trees.columns))       
 
-    # keep living trees only, if the file has a status column
+
     if cfg['status_col']:
         trees = trees[trees[cfg['status_col']] == cfg['status_keep']]
 
-    # LA: drop vacant planting sites, stumps and dead trees
+
     if cfg.get('drop_col'):
         label = trees[cfg['drop_col']].fillna('').str.upper()
         not_tree = label.str.contains('|'.join(cfg['drop_words']))
         print('Rows dropped as vacant/stump/dead:', int(not_tree.sum()))
         trees = trees[~not_tree]
 
-    # make the coordinates numeric, drop missing and zero values (same cleaning as Lab 6)
+    
     trees = trees.assign(
         lat=pd.to_numeric(trees[cfg['lat_col']], errors='coerce'),
         lon=pd.to_numeric(trees[cfg['lon_col']], errors='coerce'),
@@ -84,7 +74,7 @@ def load_trees(cfg):
     ).to_crs(cfg['crs'])
     print('Trees kept:', len(trees_gdf))
 
-    # NYC's tree census also has trunk size and health; keep them when the file has them
+   
     keep = ['geometry']
     if 'tree_dbh' in trees_gdf.columns:
         trees_gdf['tree_dbh'] = pd.to_numeric(trees_gdf['tree_dbh'], errors='coerce')
@@ -94,17 +84,15 @@ def load_trees(cfg):
     return trees_gdf[keep]
 
 
-# ----------------------------------------------------------------------
+
 # STEP 2. Census tracts
-# ----------------------------------------------------------------------
+
 def load_tracts(cfg, year=YEAR):
     from pygris import tracts
     tr = tracts(state=cfg['state'], county=cfg['counties'], year=year, cb=True, cache=True)
     tr = tr[['GEOID', 'geometry']].to_crs(cfg['crs'])
     print('Tracts in counties:', len(tr))
 
-    # LA: the street tree inventory covers only the City of LA, so keep tracts
-    # that are at least half inside the city (otherwise county tracts show 0 trees)
     if cfg.get('city_place'):
         from pygris import places
         pl = places(state=cfg['state'], year=year, cb=True, cache=True)
@@ -115,18 +103,14 @@ def load_tracts(cfg, year=YEAR):
         share = inside.groupby('GEOID')['in_area'].sum() / tr.set_index('GEOID').geometry.area
         keep = share[share >= 0.5].index
         tr = tr[tr['GEOID'].isin(keep)].copy()
-        print('Tracts at least half inside the city:', len(tr))   # expect roughly 1,000
+        print('Tracts at least half inside the city:', len(tr))  
     return tr
 
 
-# ----------------------------------------------------------------------
 # STEP 3. ACS income and race by tract
-# ----------------------------------------------------------------------
+
 def load_acs(cfg, year=YEAR):
-    # B19013_001E = median household income
-    # B03002_001E = total population, B03002_003E = White alone, not Hispanic or Latino
-    # the Census API now needs a free key: put it alone in a file named census_key.txt
-    # next to this script (keep that file OUT of the public GitHub repo)
+
     key = open('census_key.txt').read().strip() if os.path.exists('census_key.txt') else ''
     if not key:
         print('No Census key found. Put your key in census_key.txt next to this script.')
@@ -146,18 +130,17 @@ def load_acs(cfg, year=YEAR):
     acs['GEOID'] = acs['state'] + acs['county'] + acs['tract']
     for col in ['B19013_001E', 'B03002_001E', 'B03002_003E']:
         acs[col] = pd.to_numeric(acs[col], errors='coerce')
-    # the Census uses large negative numbers for "not available"
     acs.loc[acs['B19013_001E'] < 0, 'B19013_001E'] = np.nan
     acs = acs.rename(columns={'B19013_001E': 'median_income', 'B03002_001E': 'pop'})
     acs['pct_nonwhite'] = 100 * (1 - acs['B03002_003E'] / acs['pop'])
     return acs[['GEOID', 'median_income', 'pop', 'pct_nonwhite']]
 
 
-# ----------------------------------------------------------------------
+
 # STEP 4. Street miles per tract
-# ----------------------------------------------------------------------
+
 def street_miles_from_roads(road_lines, tract_gdf):
-    # cut the roads at tract borders, then add up the length inside each tract
+
     pieces = gpd.overlay(road_lines[['geometry']], tract_gdf[['GEOID', 'geometry']], how='intersection', keep_geom_type=True)
     pieces['miles'] = pieces.geometry.length / M_PER_MILE
     return pieces.groupby('GEOID', as_index=False).agg(street_miles=('miles', 'sum'))
@@ -168,15 +151,12 @@ def load_roads(cfg, year=YEAR):
     parts = [roads(state=cfg['state'], county=c, year=year, cache=True) for c in cfg['counties']]
     r = pd.concat(parts, ignore_index=True)
     r = gpd.GeoDataFrame(r, geometry='geometry', crs=parts[0].crs).to_crs(cfg['crs'])
-    # keep ordinary streets: S1200 = secondary roads, S1400 = local neighborhood roads
     r = r[r['MTFCC'].isin(['S1200', 'S1400'])]
     print('Road segments kept:', len(r))
     return r
 
 
-# ----------------------------------------------------------------------
 # STEP 5. Tree density
-# ----------------------------------------------------------------------
 def tree_density(trees_gdf, tract_gdf, miles_df):
     joined = gpd.sjoin(trees_gdf, tract_gdf[['GEOID', 'geometry']], how='inner', predicate='within')
     counts = joined.groupby('GEOID', as_index=False).agg(n_trees=('GEOID', 'size'))
@@ -189,32 +169,32 @@ def tree_density(trees_gdf, tract_gdf, miles_df):
         counts = counts.merge(good, on='GEOID', how='left')
     out = tract_gdf.merge(counts, on='GEOID', how='left').merge(miles_df, on='GEOID', how='left')
     out['n_trees'] = out['n_trees'].fillna(0)
-    out = out[out['street_miles'] > 0].copy()          # tracts with no streets can't be divided
+    out = out[out['street_miles'] > 0].copy()          
     out['trees_per_mile'] = out['n_trees'] / out['street_miles']
     return out
 
 
-# ----------------------------------------------------------------------
+
 # STEP 6. HOLC redlining grade for each tract
-# ----------------------------------------------------------------------
+
 def holc_for_tracts(tract_gdf, holc_gdf):
     holc_gdf = holc_gdf[holc_gdf['holc_grade'].isin(['A', 'B', 'C', 'D'])].copy()
     holc_gdf['geometry'] = make_valid(holc_gdf['geometry'])
     pieces = gpd.overlay(tract_gdf[['GEOID', 'geometry']], holc_gdf[['holc_grade', 'geometry']], how='intersection', keep_geom_type=True)
     pieces['piece_area'] = pieces.geometry.area
-    # the grade that covers the most of each tract wins
+
     best = pieces.loc[pieces.groupby('GEOID')['piece_area'].idxmax(), ['GEOID', 'holc_grade']]
-    # share of the tract that was actually graded (small shares are unreliable)
+
     covered = pieces.groupby('GEOID', as_index=False).agg(graded_area=('piece_area', 'sum'))
     out = tract_gdf.merge(best, on='GEOID', how='left').merge(covered, on='GEOID', how='left')
     out['graded_share'] = out['graded_area'].fillna(0) / out.geometry.area
     out['holc_grade'] = out['holc_grade'].fillna('Ungraded')
-    out.loc[out['graded_share'] < 0.5, 'holc_grade'] = 'Ungraded'     # require at least half the tract graded
+    out.loc[out['graded_share'] < 0.5, 'holc_grade'] = 'Ungraded'    
     return out.drop(columns='graded_area')
 
 
 def load_holc(cfg, tract_gdf):
-    # read only the HOLC areas inside the city's bounding box (the download can cover every US city)
+
     bounds = tuple(tract_gdf.to_crs('EPSG:4326').total_bounds)
     files = glob.glob(cfg['holc_files'])
     print('HOLC files found:', files)
@@ -222,7 +202,7 @@ def load_holc(cfg, tract_gdf):
     holc = pd.concat(parts, ignore_index=True)
     holc = gpd.GeoDataFrame(holc, geometry='geometry', crs=parts[0].crs).to_crs(cfg['crs'])
     print('HOLC columns:', list(holc.columns))
-    # different Mapping Inequality downloads name the grade column differently
+
     for name in ['holc_grade', 'grade', 'HOLC_grade', 'HOLC_Grade', 'GRADE']:
         if name in holc.columns:
             holc = holc.rename(columns={name: 'holc_grade'})
@@ -230,7 +210,7 @@ def load_holc(cfg, tract_gdf):
     else:
         raise SystemExit('Could not find the HOLC grade column. Look at the list of HOLC columns printed above.')
     holc['holc_grade'] = holc['holc_grade'].astype(str).str.strip().str.upper()
-    # keep only areas that actually touch the study tracts
+
     holc = holc[holc.intersects(tract_gdf.union_all())].copy()
     print('HOLC areas in the study area:', len(holc))
     print(holc['holc_grade'].value_counts())
@@ -249,7 +229,6 @@ def load_heat(cfg):
         heat = raw[['GEOID', 'UHI_summer_day']].rename(columns={'UHI_summer_day': 'heat'})
     elif 'GEOID' in raw.columns and 'heat' in raw.columns:
         heat = raw[['GEOID', 'heat']].copy()
-        # restore the leading 0 that Excel drops, and drop any ".0"
         heat['GEOID'] = heat['GEOID'].astype(str).str.strip().str.split('.').str[0].str.zfill(11)
     else:
         print('Heat file columns:', list(raw.columns))
@@ -259,9 +238,9 @@ def load_heat(cfg):
     return heat
 
 
-# ----------------------------------------------------------------------
+
 # STEP 7-8. Heat, groups, regression, mirage tracts
-# ----------------------------------------------------------------------
+
 def add_groups(df):
     df = df.copy()
     df['income_k'] = df['median_income'] / 1000
@@ -270,7 +249,6 @@ def add_groups(df):
 
 
 def mirage_flag(df, share=1/3):
-    # a "mirage" tract: lots of trees (top third) but still hot (top third)
     tree_cut = df['trees_per_mile'].quantile(1 - share)
     heat_cut = df['heat'].quantile(1 - share)
     df = df.copy()
@@ -284,7 +262,6 @@ def run_analysis(df):
     print('\nTrees per street mile by HOLC grade:')
     print(df.groupby('holc_grade')['trees_per_mile'].agg(['count', 'mean', 'median']).round(1))
 
-    # NYC only: tree size and health (LA's inventory does not have these)
     for col, label in [('mean_dbh', 'Average trunk diameter (inches)'), ('pct_good', 'Percent of trees rated Good')]:
         if col in df.columns:
             print(f'\n{label} by income quartile:')
@@ -307,9 +284,9 @@ def run_analysis(df):
     return model
 
 
-# ----------------------------------------------------------------------
+
 # STEP 9. Maps and charts
-# ----------------------------------------------------------------------
+
 def north_arrow(ax):
     ax.annotate('N', xy=(0.06, 0.95), xytext=(0.06, 0.85), xycoords='axes fraction',
                 ha='center', va='center', fontsize=14, fontweight='bold',
@@ -319,15 +296,15 @@ def north_arrow(ax):
 def make_figures(df, holc_gdf, city, full=None):
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
-    base = full if full is not None else df          # all tracts with streets, including ones dropped for missing data
+    base = full if full is not None else df          
     # Map 1: tree density with redlined (C and D) areas outlined
     fig, ax = plt.subplots(figsize=(9, 9))
     base.plot(ax=ax, column='trees_per_mile', scheme='Quantiles', k=5, cmap='Greens', legend=True,
             legend_kwds={'fmt': '{:.0f}', 'title': 'Trees per street mile', 'loc': 'upper right', 'fontsize': 8},
             edgecolor='white', linewidth=0.2)
-    d_areas = gpd.clip(holc_gdf[holc_gdf['holc_grade'] == 'D'], base[['geometry']].dissolve())   # outline only the parts inside the study area
+    d_areas = gpd.clip(holc_gdf[holc_gdf['holc_grade'] == 'D'], base[['geometry']].dissolve())  
     d_areas.boundary.plot(ax=ax, color='red', linewidth=0.8)
-    ax.add_artist(ax.get_legend())                                  # keep the tree legend
+    ax.add_artist(ax.get_legend())                                
     ax.legend(handles=[Line2D([0], [0], color='red', lw=1.2, label='HOLC grade D ("hazardous"), 1939')],
               loc='lower right', fontsize=8, frameon=True)
     ax.add_artist(ScaleBar(1, location='lower left'))
@@ -368,9 +345,9 @@ def make_figures(df, holc_gdf, city, full=None):
     plt.show()
 
 
-# ----------------------------------------------------------------------
+
 # RUN
-# ----------------------------------------------------------------------
+
 class Tee:
     """Sends everything that is printed to the screen AND to the log file."""
     def __init__(self, *files):
@@ -408,7 +385,7 @@ def run():
     if STOP_AFTER < 4: return
 
     step(4, 'Street miles per tract (Census roads cut at tract borders)')
-    miles_file = f'{CITY}_street_miles.csv'          # step 4 is slow, so the result is saved and reused
+    miles_file = f'{CITY}_street_miles.csv'          
     if os.path.exists(miles_file):
         miles_df = pd.read_csv(miles_file, dtype={'GEOID': str})
         print('Street miles loaded from', miles_file)
