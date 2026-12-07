@@ -1,0 +1,321 @@
+# Shade in the City: street trees, heat, and historic redlining
+
+
+import glob
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import requests
+import matplotlib.pyplot as plt
+import statsmodels.formula.api as smf
+from shapely import make_valid
+from matplotlib_scalebar.scalebar import ScaleBar
+
+
+CITY = 'LA'           
+STOP_AFTER = 9        
+YEAR = 2022           
+
+CONFIG = {
+    'NYC': dict(
+        state='NY', state_fips='36',
+        counties=['005', '047', '061', '081', '085'],   
+        crs='EPSG:32618',                                
+        tree_file='nyc_street_trees.csv',                
+        lat_col='latitude', lon_col='longitude',
+        status_col='status', status_keep='Alive',        
+        holc_files='holc_nyc/*.json',                    
+        heat_file='heat_nyc.csv',                        
+    ),
+    'LA': dict(
+        state='CA', state_fips='06',
+        counties=['037'],                                
+        crs='EPSG:32611',                                
+        tree_file='la_street_trees.csv',                
+        lat_col='latitude', lon_col='longitude',         
+        status_col=None, status_keep=None,
+        drop_col='trees_spec',                           
+        drop_words=['VACANT', 'STUMP', 'DEAD'],          
+        city_place='44000',                              
+        holc_files='holc_la/*.json',
+        heat_file='heat_la.csv',                         
+    ),
+}
+cfg = CONFIG[CITY]
+M_PER_MILE = 1609.34
+
+
+# STEP 1. Tree points
+def load_trees(cfg):
+    trees = pd.read_csv(cfg['tree_file'], low_memory=False)
+    print('Rows in tree file:', len(trees))
+    print(list(trees.columns))        
+
+    if cfg['status_col']:
+        trees = trees[trees[cfg['status_col']] == cfg['status_keep']]
+
+    if cfg.get('drop_col'):
+        label = trees[cfg['drop_col']].fillna('').str.upper()
+        not_tree = label.str.contains('|'.join(cfg['drop_words']))
+        print('Rows dropped as vacant/stump/dead:', int(not_tree.sum()))
+        trees = trees[~not_tree]
+
+    trees = trees.assign(
+        lat=pd.to_numeric(trees[cfg['lat_col']], errors='coerce'),
+        lon=pd.to_numeric(trees[cfg['lon_col']], errors='coerce'),
+    ).dropna(subset=['lat', 'lon'])
+    trees = trees[(trees['lat'] != 0) & (trees['lon'] != 0)]
+
+    trees_gdf = gpd.GeoDataFrame(
+        trees, geometry=gpd.points_from_xy(trees['lon'], trees['lat']), crs='EPSG:4326'
+    ).to_crs(cfg['crs'])
+    print('Trees kept:', len(trees_gdf))
+    return trees_gdf[['geometry']]
+
+
+# STEP 2. Census tracts
+def load_tracts(cfg, year=YEAR):
+    from pygris import tracts
+    tr = tracts(state=cfg['state'], county=cfg['counties'], year=year, cb=True, cache=True)
+    tr = tr[['GEOID', 'geometry']].to_crs(cfg['crs'])
+    print('Tracts in counties:', len(tr))
+
+    if cfg.get('city_place'):
+        from pygris import places
+        pl = places(state=cfg['state'], year=year, cb=True, cache=True)
+        city = pl[pl['PLACEFP'] == cfg['city_place']].to_crs(cfg['crs'])
+        print('City boundary:', city['NAME'].tolist())
+        inside = gpd.overlay(tr, city[['geometry']], how='intersection', keep_geom_type=True)
+        inside['in_area'] = inside.geometry.area
+        share = inside.groupby('GEOID')['in_area'].sum() / tr.set_index('GEOID').geometry.area
+        keep = share[share >= 0.5].index
+        tr = tr[tr['GEOID'].isin(keep)].copy()
+        print('Tracts at least half inside the city:', len(tr))   # expect roughly 1,000
+    return tr
+
+
+# STEP 3. ACS income and race by tract
+def load_acs(cfg, year=YEAR):
+    import os
+    key = open('census_key.txt').read().strip() if os.path.exists('census_key.txt') else ''
+    if not key:
+        print('No Census key found. Put your key in census_key.txt next to this script.')
+        raise SystemExit
+    url = (f'https://api.census.gov/data/{year}/acs/acs5'
+           f'?get=B19013_001E,B03002_001E,B03002_003E&for=tract:*'
+           f"&in=state:{cfg['state_fips']}&in=county:" + ','.join(cfg['counties'])
+           + f'&key={key}')
+    resp = requests.get(url, timeout=120)
+    try:
+        rows = resp.json()
+    except ValueError:
+        print('Census API did not return data. Status:', resp.status_code)
+        print('Reply:', resp.text[:500])
+        raise SystemExit
+    acs = pd.DataFrame(rows[1:], columns=rows[0])
+    acs['GEOID'] = acs['state'] + acs['county'] + acs['tract']
+    for col in ['B19013_001E', 'B03002_001E', 'B03002_003E']:
+        acs[col] = pd.to_numeric(acs[col], errors='coerce')
+    acs.loc[acs['B19013_001E'] < 0, 'B19013_001E'] = np.nan
+    acs = acs.rename(columns={'B19013_001E': 'median_income', 'B03002_001E': 'pop'})
+    acs['pct_nonwhite'] = 100 * (1 - acs['B03002_003E'] / acs['pop'])
+    return acs[['GEOID', 'median_income', 'pop', 'pct_nonwhite']]
+
+
+# STEP 4. Street miles per tract
+def street_miles_from_roads(road_lines, tract_gdf):
+    pieces = gpd.overlay(road_lines[['geometry']], tract_gdf[['GEOID', 'geometry']], how='intersection', keep_geom_type=True)
+    pieces['miles'] = pieces.geometry.length / M_PER_MILE
+    return pieces.groupby('GEOID', as_index=False).agg(street_miles=('miles', 'sum'))
+
+
+def load_roads(cfg, year=YEAR):
+    from pygris import roads
+    parts = [roads(state=cfg['state'], county=c, year=year, cache=True) for c in cfg['counties']]
+    r = pd.concat(parts, ignore_index=True)
+    r = gpd.GeoDataFrame(r, geometry='geometry', crs=parts[0].crs).to_crs(cfg['crs'])
+    r = r[r['MTFCC'].isin(['S1200', 'S1400'])]
+    print('Road segments kept:', len(r))
+    return r
+
+
+# STEP 5. Tree density
+def tree_density(trees_gdf, tract_gdf, miles_df):
+    joined = gpd.sjoin(trees_gdf, tract_gdf[['GEOID', 'geometry']], how='inner', predicate='within')
+    counts = joined.groupby('GEOID', as_index=False).agg(n_trees=('GEOID', 'size'))
+    out = tract_gdf.merge(counts, on='GEOID', how='left').merge(miles_df, on='GEOID', how='left')
+    out['n_trees'] = out['n_trees'].fillna(0)
+    out = out[out['street_miles'] > 0].copy()          # tracts with no streets can't be divided
+    out['trees_per_mile'] = out['n_trees'] / out['street_miles']
+    return out
+
+
+# STEP 6. HOLC redlining grade for each tract
+def holc_for_tracts(tract_gdf, holc_gdf):
+    holc_gdf = holc_gdf[holc_gdf['holc_grade'].isin(['A', 'B', 'C', 'D'])].copy()
+    holc_gdf['geometry'] = make_valid(holc_gdf['geometry'])
+    pieces = gpd.overlay(tract_gdf[['GEOID', 'geometry']], holc_gdf[['holc_grade', 'geometry']], how='intersection', keep_geom_type=True)
+    pieces['piece_area'] = pieces.geometry.area
+    best = pieces.loc[pieces.groupby('GEOID')['piece_area'].idxmax(), ['GEOID', 'holc_grade']]
+    covered = pieces.groupby('GEOID', as_index=False).agg(graded_area=('piece_area', 'sum'))
+    out = tract_gdf.merge(best, on='GEOID', how='left').merge(covered, on='GEOID', how='left')
+    out['graded_share'] = out['graded_area'].fillna(0) / out.geometry.area
+    out['holc_grade'] = out['holc_grade'].fillna('Ungraded')
+    out.loc[out['graded_share'] < 0.5, 'holc_grade'] = 'Ungraded'     
+    return out.drop(columns='graded_area')
+
+
+def load_holc(cfg):
+    files = glob.glob(cfg['holc_files'])
+    print('HOLC files found:', files)
+    parts = [gpd.read_file(f) for f in files]
+    holc = pd.concat(parts, ignore_index=True)
+    print('HOLC columns:', list(holc.columns))
+    if 'holc_grade' not in holc.columns and 'grade' in holc.columns:
+        holc = holc.rename(columns={'grade': 'holc_grade'})
+    holc['holc_grade'] = holc['holc_grade'].astype(str).str.strip().str.upper()
+    print(holc['holc_grade'].value_counts())
+    return gpd.GeoDataFrame(holc, geometry='geometry', crs=parts[0].crs).to_crs(cfg['crs'])
+
+
+# STEP 7-8. Heat, groups, regression, mirage tracts
+def add_groups(df):
+    df = df.copy()
+    df['income_k'] = df['median_income'] / 1000
+    df['income_quartile'] = pd.qcut(df['median_income'], q=4, labels=['Q1 (lowest)', 'Q2', 'Q3', 'Q4 (highest)'])
+    return df
+
+
+def mirage_flag(df, share=1/3):
+    tree_cut = df['trees_per_mile'].quantile(1 - share)
+    heat_cut = df['heat'].quantile(1 - share)
+    df = df.copy()
+    df['mirage'] = (df['trees_per_mile'] >= tree_cut) & (df['heat'] >= heat_cut)
+    return df
+
+
+def run_analysis(df):
+    print('\nTrees per street mile by income quartile:')
+    print(df.groupby('income_quartile', observed=True)['trees_per_mile'].agg(['count', 'mean', 'median']).round(1))
+    print('\nTrees per street mile by HOLC grade:')
+    print(df.groupby('holc_grade')['trees_per_mile'].agg(['count', 'mean', 'median']).round(1))
+    print('\nCorrelations:')
+    print(df[['trees_per_mile', 'heat', 'median_income', 'pct_nonwhite']].corr().round(2))
+
+    model = smf.ols('heat ~ trees_per_mile + income_k + pct_nonwhite', data=df).fit()
+    print('\nRegression of heat on trees, income ($1000s) and percent non-white:')
+    print(model.summary().tables[1])
+    print('R-squared:', round(model.rsquared, 3))
+    return model
+
+
+# STEP 9. Maps and charts
+def north_arrow(ax):
+    ax.annotate('N', xy=(0.06, 0.95), xytext=(0.06, 0.85), xycoords='axes fraction',
+                ha='center', va='center', fontsize=14, fontweight='bold',
+                arrowprops=dict(facecolor='black', width=4, headwidth=12))
+
+
+def make_figures(df, holc_gdf, city):
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    fig, ax = plt.subplots(figsize=(9, 9))
+    df.plot(ax=ax, column='trees_per_mile', scheme='Quantiles', k=5, cmap='Greens', legend=True,
+            legend_kwds={'fmt': '{:.0f}', 'title': 'Trees per street mile', 'loc': 'upper right', 'fontsize': 8},
+            edgecolor='white', linewidth=0.2)
+    d_areas = gpd.clip(holc_gdf[holc_gdf['holc_grade'] == 'D'], df)   
+    d_areas.boundary.plot(ax=ax, color='red', linewidth=0.8)
+    ax.add_artist(ax.get_legend())                                  
+    ax.legend(handles=[Line2D([0], [0], color='red', lw=1.2, label='HOLC grade D ("hazardous"), 1939')],
+              loc='lower right', fontsize=8, frameon=True)
+    ax.add_artist(ScaleBar(1, location='lower left'))
+    north_arrow(ax)
+    ax.set_title(f'{city}: Street Trees per Street Mile by Census Tract')
+    ax.set_axis_off()
+    fig.savefig(f'{city}_map_tree_density.png', dpi=300, bbox_inches='tight')
+
+    # Map 2: mirage tracts
+    fig2, ax2 = plt.subplots(figsize=(9, 9))
+    df.plot(ax=ax2, color='whitesmoke', edgecolor='lightgrey', linewidth=0.2)
+    df[df['mirage']].plot(ax=ax2, color='firebrick')
+    ax2.legend(handles=[Patch(facecolor='firebrick', label='Mirage tract: top third for trees\nand top third for heat'),
+                        Patch(facecolor='whitesmoke', edgecolor='lightgrey', label='Other tracts')],
+               loc='upper right', fontsize=8)
+    ax2.add_artist(ScaleBar(1, location='lower left'))
+    north_arrow(ax2)
+    ax2.set_title(f'{city}: "Mirage" Tracts with Many Trees but High Heat')
+    ax2.set_axis_off()
+    fig2.savefig(f'{city}_map_mirage.png', dpi=300, bbox_inches='tight')
+
+    # Chart: trees per mile by income quartile and by HOLC grade
+    fig3, axes = plt.subplots(1, 2, figsize=(11, 4))
+    by_inc = df.groupby('income_quartile', observed=True)['trees_per_mile'].mean()
+    axes[0].bar(by_inc.index.astype(str), by_inc.values, color='seagreen')
+    axes[0].set_title('By income quartile'); axes[0].set_ylabel('Average trees per street mile')
+    by_holc = df.groupby('holc_grade')['trees_per_mile'].mean().reindex(['A', 'B', 'C', 'D', 'Ungraded'])
+    axes[1].bar(by_holc.index, by_holc.values, color='seagreen')
+    axes[1].set_title('By HOLC grade (1939)')
+    axes[0].set_xlabel('Median household income quartile (ACS 2022)')
+    axes[1].set_xlabel('Grade covering most of the tract')
+    for a in axes:
+        a.grid(axis='y', alpha=0.25)
+    fig3.suptitle(f'{city}: Tree Density by Neighborhood Group')
+    fig3.savefig(f'{city}_charts_groups.png', dpi=300, bbox_inches='tight')
+    plt.show()
+
+
+
+# RUN
+
+if __name__ == '__main__':
+    trees_gdf = load_trees(cfg)
+    if STOP_AFTER < 2: raise SystemExit
+
+    tract_gdf = load_tracts(cfg)
+    if STOP_AFTER < 4: raise SystemExit
+
+
+    import os
+    miles_file = f'{CITY}_street_miles.csv'
+    if os.path.exists(miles_file):
+        miles_df = pd.read_csv(miles_file, dtype={'GEOID': str})
+        print('Street miles loaded from', miles_file)
+    else:
+        road_lines = load_roads(cfg)
+        miles_df = street_miles_from_roads(road_lines, tract_gdf)
+        miles_df.to_csv(miles_file, index=False)
+    print(miles_df['street_miles'].describe().round(1))
+    if STOP_AFTER < 5: raise SystemExit
+
+    dens = tree_density(trees_gdf, tract_gdf, miles_df)
+    print(dens['trees_per_mile'].describe().round(1))
+    if STOP_AFTER < 6: raise SystemExit
+
+    holc_gdf = load_holc(cfg)
+    holc_gdf = holc_gdf[holc_gdf.intersects(dens.union_all())].copy()
+    print('HOLC areas in the study area:', len(holc_gdf))
+    dens = holc_for_tracts(dens, holc_gdf)
+    print(dens['holc_grade'].value_counts())
+    if STOP_AFTER < 7: raise SystemExit
+
+    acs = load_acs(cfg)                     
+    print(acs.describe().round(1))
+    heat = pd.read_csv(cfg['heat_file'], dtype={'GEOID': str})
+    heat['GEOID'] = heat['GEOID'].str.strip().str.split('.').str[0].str.zfill(11)  
+    matched = dens['GEOID'].isin(heat['GEOID']).mean()
+    print(f'Share of tracts with a heat value: {matched:.0%}')
+    if matched < 0.8:
+        print('WARNING: low match. The heat file may use 2010 tracts; this script uses 2020 tracts.')
+    df = dens.merge(acs, on='GEOID', how='left').merge(heat, on='GEOID', how='left')
+    df = df.dropna(subset=['median_income', 'pct_nonwhite', 'heat', 'trees_per_mile'])
+    df = add_groups(df)
+    print('Tracts in analysis:', len(df))
+    if STOP_AFTER < 8: raise SystemExit
+
+    df = mirage_flag(df)
+    model = run_analysis(df)
+    print('Mirage tracts:', int(df['mirage'].sum()))
+    df.drop(columns='geometry').to_csv(f'{CITY}_tract_table.csv', index=False)
+    if STOP_AFTER < 9: raise SystemExit
+
+    make_figures(df, holc_gdf, CITY)
